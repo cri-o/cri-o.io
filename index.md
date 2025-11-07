@@ -171,7 +171,7 @@ CRI-O is an implementation of the Kubernetes CRI (Container Runtime Interface) t
 OCI (Open Container Initiative) compatible runtimes.
 It is a lightweight alternative to using Docker as the runtime for kubernetes.
 It allows Kubernetes to use any OCI-compliant
-runtime as the container runtime for running pods. Today it supports runc and Kata Containers
+runtime as the container runtime for running pods. Today it supports crun, runc and Kata Containers
 as the container runtimes but any OCI-conformant runtime can be plugged in principle.
 
 CRI-O supports OCI container images and can pull from any container registry.
@@ -201,7 +201,7 @@ The architectural components are as follows:
 - CRI-O uses the `containers/image` library to pull the image from a container registry.
 - The downloaded image is unpacked into the container's root filesystems, stored in COW file systems, using containers/storage library.
 - After the rootfs has been created for the container, CRI-O generates an OCI runtime specification json file describing how to run the container using the OCI Generate tools.
-- CRI-O then launches an OCI Compatible Runtime using the specification to run the container proceses. The default OCI Runtime is runc.
+- CRI-O then launches an OCI Compatible Runtime using the specification to run the container proceses. The default OCI Runtime is crun.
 - Each container is monitored by a separate `conmon` process. The conmon process holds the `pty` of the PID1 of the container process.  It handles logging for the container and records the exit code for the container process.
 - Networking for the pod is setup through use of [CNI](https://github.com/containernetworking/cni), so any CNI plugin can be used with CRI-O.
 
@@ -219,7 +219,7 @@ CRI-O is made up of several components that are found in different GitHub reposi
 ### OCI compatible runtimes
 
 CRI-O supports any [OCI compatible runtime](https://github.com/opencontainers/runtime-tools).
-We test with runc and Clear Containers today.
+We test with crun and Clear Containers today.
 
 ### Storage
 
