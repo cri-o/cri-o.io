@@ -27,7 +27,7 @@ This project contains a bunch of other [subprojects](https://build.opensuse.org/
 ### Important Notice
 
 We switched from `https://pkgs.k8s.io/addons:/cri-o` to a new subproject
-`https://download.opensuse.org/repositories/isv:/cri-o` to work independently
+`https://download.opensuse.org/repositories/isv:/cri-o:/` to work independently
 from the pkgs.k8s.io CDN. Please switch over if you haven't already (see the examples below).
 
 - [Stable Versions](https://github.com/cri-o/packaging?tab=readme-ov-file#stable-versions) 
