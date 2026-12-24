@@ -1,5 +1,6 @@
 ---
 layout: default
+mermaid: true
 ---
 
 {:.features}
@@ -204,6 +205,174 @@ The architectural components are as follows:
 - CRI-O then launches an OCI Compatible Runtime using the specification to run the container proceses. The default OCI Runtime is runc.
 - Each container is monitored by a separate `conmon` process. The conmon process holds the `pty` of the PID1 of the container process.  It handles logging for the container and records the exit code for the container process.
 - Networking for the pod is setup through use of [CNI](https://github.com/containernetworking/cni), so any CNI plugin can be used with CRI-O.
+
+### Architecture in depth
+
+These diagrams describe the architecture in CRI-O
+[main at `eeb163d3207e`](https://github.com/cri-o/cri-o/tree/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a).
+The diagrams distinguish the **CRI v1 API boundary** from the **CRI-O process
+boundary**. CRI connects the kubelet to CRI-O's RuntimeService and ImageService.
+Monitor, runtime, networking and telemetry interfaces are separate from CRI.
+External components are shown only at their integration points; their internal
+architecture is outside this page's scope. Optional paths depend on configuration.
+
+#### Services and host integration
+
+```mermaid
+flowchart LR
+    accTitle: CRI-O services and host integration
+    accDescr: Kubelet crosses the CRI v1 API boundary to call RuntimeService and ImageService inside the CRI-O process. Streaming and external integrations use separate interfaces. An optional CRI-O child process performs image pulls.
+    Kubelet["Kubelet / CRI clients"]
+    Admin["Operators"]
+
+    subgraph Daemon["CRI-O process boundary"]
+        subgraph CRI["CRI v1 API boundary"]
+            RuntimeAPI["RuntimeService"]
+            ImageAPI["ImageService"]
+        end
+        Lifecycle["Sandbox and container lifecycle<br/>OCI spec, namespaces, security, state"]
+        Images["Image service<br/>go.podman.io/image/v5"]
+        Storage["Storage service<br/>go.podman.io/storage"]
+        Network["Network integration<br/>ocicni"]
+        Dispatch["Runtime handler dispatch<br/>internal/oci.Runtime"]
+        Streaming["Exec / attach / port-forward<br/>streaming server"]
+        NRI["NRI adaptation"]
+        Telemetry["Metrics endpoint / tracing"]
+        Host["Config / HTTP status API<br/>cgroups / service notifications"]
+    end
+
+    PullWorker["crio-pull-image child<br/>optional separate pull cgroup"]
+    Registry["Image registries"]
+    Disk["Host image layers, rootfs<br/>and persisted container state"]
+    CNI["CNI plugin executables<br/>pod network setup / teardown"]
+    Plugins["NRI plugin processes"]
+    Prometheus["Prometheus"]
+    Collector["OpenTelemetry collector"]
+    Systemd["systemd / host cgroup filesystem"]
+
+    Kubelet <-->|"CRI v1 / gRPC / Unix socket"| RuntimeAPI
+    Kubelet <-->|"CRI v1 / gRPC / Unix socket"| ImageAPI
+    Kubelet <-->|"Streaming I/O — separate from CRI RPC"| Streaming
+    Admin -->|"TOML config / SIGHUP / HTTP status"| Host
+    RuntimeAPI --> Lifecycle
+    ImageAPI --> Images
+    Lifecycle --> Storage
+    Lifecycle --> Network
+    Lifecycle -->|"Runtime calls"| Dispatch
+    Lifecycle <--> NRI
+    NRI <-->|"Events, adjustments, resource updates"| Plugins
+    Images -->|"In-process image pull"| Registry
+    Images -.->|"Optional re-exec"| PullWorker
+    PullWorker -->|"Pull images"| Registry
+    PullWorker -->|"Store image layers"| Disk
+    Images -->|"Store downloaded layers"| Storage
+    Storage --> Disk
+    Lifecycle -->|"Persist state"| Disk
+    Network -->|"Invoke via CNI"| CNI
+    Streaming --> Dispatch
+    Prometheus -->|"Scrape metrics, if enabled"| Telemetry
+    Telemetry -->|"Export OTLP traces, if enabled"| Collector
+    Host -->|"Cgroup management; readiness / watchdog with systemd"| Systemd
+
+    style Daemon fill:#f5f9ff,stroke:#345a80,stroke-width:2px
+    style CRI fill:#e8f4ed,stroke:#237a45,stroke-width:2px
+```
+
+The two CRI services share a gRPC server. The HTTP status API shares its Unix
+socket through `cmux`, but is not a CRI service. CRI Exec, Attach and PortForward
+RPCs return URLs for separate streaming connections; the diagram shows the CRI-O
+streaming-server path. Supported `pod` handlers can instead return conmon-rs URLs.
+
+Image and storage services use linked libraries. When `separate_pull_cgroup` is
+configured, CRI-O runs image pulling in a `crio-pull-image` child process. The
+diagram shows host-managed image pulling; runtime-managed images use a different
+path selected by `runtime_pull_image`. CRI-O does not provide an image-push API.
+
+#### Runtime dispatch and execution
+
+The kubelet sends the handler name from Kubernetes RuntimeClass; an empty name
+selects CRI-O's configured default. The handler's `runtime_type` selects one of
+three implementations, and `runtime_path` identifies the runtime executable:
+
+```mermaid
+flowchart TB
+    accTitle: CRI boundary and CRI-O runtime backends
+    accDescr: Kubelet calls the CRI RuntimeService inside CRI-O. Runtime dispatch selects the OCI, pod or VM backend. External conmon, conmon-rs, OCI executables and shim-v2 endpoints use interfaces distinct from CRI; their internals are not shown.
+    Kubelet["Kubelet / CRI client"]
+
+    subgraph Daemon["CRI-O process boundary"]
+        subgraph CRI["CRI v1 API boundary"]
+            RuntimeAPI["RuntimeService"]
+        end
+        Lifecycle["Sandbox / container lifecycle"]
+        Dispatch["Runtime handler dispatch<br/>internal/oci.Runtime"]
+        OCI["runtime_type = oci<br/>runtimeOCI — runtime_oci.go"]
+        Pod["runtime_type = pod<br/>runtimePod — runtime_pod.go"]
+        VM["runtime_type = vm<br/>runtimeVM — runtime_vm.go"]
+        RuntimeAPI --> Lifecycle
+        Lifecycle --> Dispatch
+        Dispatch --> OCI
+        Dispatch --> Pod
+        Dispatch --> VM
+        Pod -.->|"Reuse runtimeOCI methods"| OCI
+    end
+
+    subgraph External["Outside CRI-O"]
+        Conmon["conmon<br/>per-container monitor"]
+        ConmonRS["conmon-rs<br/>per-pod server"]
+        Runtime["OCI runtime executable<br/>runc / crun"]
+        Shim["Shim-v2 runtime endpoint<br/>implementation not shown"]
+    end
+
+    Kubelet <-->|"CRI v1 / gRPC / Unix socket"| RuntimeAPI
+    OCI -->|"Spawn for create / ExecSync"| Conmon
+    Conmon -->|"OCI executable invocation"| Runtime
+    OCI -->|"Direct OCI CLI: start, state, kill, delete, ..."| Runtime
+    Pod <-->|"Cap'n Proto RPC / Unix socket"| ConmonRS
+    ConmonRS -->|"OCI executable invocation"| Runtime
+    VM -->|"Invoke shim start command"| Shim
+    VM <-->|"Task v2 API / ttrpc / Unix socket"| Shim
+
+    style Daemon fill:#f5f9ff,stroke:#345a80,stroke-width:2px
+    style CRI fill:#e8f4ed,stroke:#237a45,stroke-width:2px
+    style External fill:#fafafa,stroke:#666,stroke-dasharray:5 5
+```
+
+- **`oci`** uses conmon for container creation, synchronous exec, I/O and exit
+  monitoring. CRI-O also invokes the OCI executable directly for lifecycle operations;
+  requests do not all pass through conmon.
+- **`pod`** shares a conmon-rs server and client across a pod. It delegates monitor
+  operations over Cap'n Proto RPC and reuses `runtimeOCI` for other lifecycle
+  operations. When configured and supported by conmon-rs, streaming can be delegated
+  to that server too.
+- **`vm`** starts or reconnects to a shim-v2 endpoint and calls its Task API directly,
+  without conmon or conmon-rs. CRI-O handles container I/O through FIFOs and waits for
+  task exits through the shim. The diagram ends at that external Task API; CRI-O
+  connects to it directly without a containerd daemon.
+
+The CRI API ends at the RuntimeService handler; backend calls use OCI command-line,
+Cap'n Proto or ttrpc interfaces, as labeled. ImageService is shown in the services
+diagram above and is not part of runtime dispatch.
+
+Implementation references: [CRI registration and socket multiplexing][architecture-api],
+[server setup][architecture-server], [image pulling][architecture-images],
+[storage][architecture-storage], [networking][architecture-network],
+[NRI][architecture-nri], [metrics][architecture-metrics], [tracing][architecture-tracing],
+[runtime selection][architecture-dispatch], [OCI backend][architecture-oci],
+[pod backend][architecture-pod], and [VM backend][architecture-vm].
+
+[architecture-server]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/server/server.go
+[architecture-dispatch]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/oci/oci.go
+[architecture-oci]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/oci/runtime_oci.go
+[architecture-pod]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/oci/runtime_pod.go
+[architecture-vm]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/oci/runtime_vm.go
+[architecture-api]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/cmd/crio/main.go
+[architecture-images]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/storage/image.go
+[architecture-storage]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/storage/runtime.go
+[architecture-network]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/server/sandbox_network.go
+[architecture-nri]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/server/nri-api.go
+[architecture-metrics]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/server/metrics/metrics.go
+[architecture-tracing]: https://github.com/cri-o/cri-o/blob/eeb163d3207ec3cf7be68c8b5ca6f2b73965a56a/internal/opentelemetry/tracing_config.go
 
 ## Components
 

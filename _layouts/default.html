@@ -69,5 +69,8 @@
         ga('send', 'pageview');
       </script>
     {% endif %}
+    {% if page.mermaid %}
+      <script type="module" src="{{ '/assets/js/mermaid.js' | relative_url }}"></script>
+    {% endif %}
   </body>
 </html>
