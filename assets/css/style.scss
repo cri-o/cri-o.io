@@ -19,3 +19,15 @@
     width: 50%;
   }
 }
+
+.mermaid-diagram {
+  overflow-x: auto;
+  margin: 1rem 0;
+  padding: 1rem 0;
+
+  svg {
+    display: block;
+    max-width: none;
+    height: auto;
+  }
+}
